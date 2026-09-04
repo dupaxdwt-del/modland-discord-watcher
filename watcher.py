@@ -276,10 +276,6 @@ def main():
                 if old_seen is not None and link not in old_seen:
                     new_mods.append(
                         (game, title, link)
-
-                if old_seen is not None and link not in old_seen:
-                    new_mods.append(
-                        (game, title, link)
                     )
 
         if old_seen is None:
