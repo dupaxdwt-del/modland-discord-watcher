@@ -48,6 +48,10 @@ def fetch_html(page, url):
 def get_mod_links(page, url):
     html = fetch_html(page, url)
     soup = BeautifulSoup(html, "html.parser")
+        if "american-truck-simulator" in url:
+        print("ATS links preview:")
+        for a in soup.find_all("a", href=True)[:50]:
+            print(a.get("href"))
 
     results = []
 
