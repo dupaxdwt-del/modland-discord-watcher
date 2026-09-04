@@ -49,12 +49,52 @@ def get_mod_links(page, url):
     html = fetch_html(page, url)
     soup = BeautifulSoup(html, "html.parser")
 
-    if "american-truck-simulator" in url:
-        print("ATS links preview:")
-        for a in soup.find_all("a", href=True)[:50]:
-            print(a.get("href"))
-
     results = []
+    used = set()
+
+    for a in soup.find_all("a", href=True):
+        href = a.get("href", "").strip()
+        text = a.get_text(" ", strip=True)
+
+        if not href or not text:
+            continue
+
+        full = urljoin("https://www.modland.net", href)
+
+        # Pomijamy listingi, kategorie i inne strony systemowe
+        bad_parts = [
+            "/newest",
+            "/category/",
+            "/categories/",
+            "/cars-bus",
+            "/cars-and-bus",
+            "/trucks",
+            "/trailers",
+            "/sounds",
+            "/maps",
+        ]
+
+        if any(full.rstrip("/").endswith(x) for x in bad_parts):
+            continue
+
+        # Musi należeć do ETS2 albo ATS
+        if not (
+            "/euro-truck-simulator-2/" in full
+            or "/american-truck-simulator-mods/" in full
+        ):
+            continue
+
+        # Link musi prowadzić głębiej niż tylko do kategorii
+        path = full.split("modland.net", 1)[-1].strip("/")
+        if path.count("/") < 2:
+            continue
+
+        if full not in used:
+            used.add(full)
+            results.append((text, full))
+
+    print(f"Found {len(results)} possible mod links")
+    return results
 
     for a in soup.find_all("a", href=True):
         href = a.get("href", "")
@@ -90,6 +130,8 @@ def get_mod_links(page, url):
 def get_details(page, title, url, game):
     try:
         html = fetch_html(page, url)
+        if "cloudflare" in html.lower() and "just a moment" in html.lower():
+            raise Exception("Cloudflare challenge detected")
         soup = BeautifulSoup(html, "html.parser")
 
         og_title = soup.find("meta", property="og:title")
