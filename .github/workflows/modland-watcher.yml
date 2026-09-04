@@ -26,7 +26,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Install Chromium
-        run: python -m playwright install --with-deps chromium
+        run: python -m playwright install chromium
 
       - name: Run ModLand watcher
         env:
