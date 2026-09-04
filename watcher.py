@@ -259,7 +259,7 @@ def main():
 
         page = context.new_page()
 
-         for game, page_url in PAGES:
+        for game, page_url in PAGES:
             mods = get_mod_links(page, page_url)
 
             if game == "ETS2" and mods:
@@ -272,6 +272,10 @@ def main():
 
             for title, link in mods:
                 current_seen.add(link)
+
+                if old_seen is not None and link not in old_seen:
+                    new_mods.append(
+                        (game, title, link)
 
                 if old_seen is not None and link not in old_seen:
                     new_mods.append(
