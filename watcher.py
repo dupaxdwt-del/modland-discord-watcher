@@ -259,8 +259,16 @@ def main():
 
         page = context.new_page()
 
-        for game, page_url in PAGES:
+         for game, page_url in PAGES:
             mods = get_mod_links(page, page_url)
+
+            if game == "ETS2" and mods:
+                title, link = mods[0]
+                mod = get_details(page, title, link, game)
+                send_discord(mod)
+                print("TEST SENT:", mod["title"])
+                browser.close()
+                return
 
             for title, link in mods:
                 current_seen.add(link)
