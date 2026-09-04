@@ -10,17 +10,12 @@ from datetime import datetime, timezone
 from playwright.sync_api import sync_playwright
 
 
-# ============================================================
-# CONFIG
-# ============================================================
-
 WEBHOOK = os.environ["DISCORD_WEBHOOK_URL"]
 
 STATE_FILE = "seen.json"
-STATE_VERSION = 3
 
-# False = tylko nowe uploady ("Freshly Uploaded")
-# True = również aktualizacje ("Recently Updated")
+# False = tylko nowe uploady.
+# True = także aktualizacje już istniejących modów.
 TRACK_UPDATES = False
 
 SOURCES = [
@@ -28,166 +23,118 @@ SOURCES = [
         "id": "ETS2",
         "name": "Euro Truck Simulator 2",
         "urls": [
-            "https://www.modland.net/euro-truck-simulator-2/newest",
             "https://www.modland.net/euro-truck-simulator-2/newest/today",
+            "https://www.modland.net/euro-truck-simulator-2/newest",
         ],
     },
     {
         "id": "ATS",
         "name": "American Truck Simulator",
         "urls": [
-            "https://www.modland.net/american-truck-simulator-mods/newest",
             "https://www.modland.net/american-truck-simulator-mods/newest/today",
+            "https://www.modland.net/american-truck-simulator-mods/newest",
         ],
     },
 ]
 
 
-# ============================================================
+# =========================================================
 # STATE
-# ============================================================
+# =========================================================
 
-def load_state():
-    """
-    Nowy format:
-    {
-        "version": 3,
-        "seen": [...]
-    }
-
-    Jeśli znaleziony zostanie stary seen.json z poprzednich wersji,
-    watcher zrobi bezpieczny bootstrap zamiast spamować Discorda.
-    """
+def load_seen():
     if not os.path.exists(STATE_FILE):
-        return set(), True
+        return set()
 
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
 
-        if (
-            isinstance(data, dict)
-            and data.get("version") == STATE_VERSION
-            and isinstance(data.get("seen"), list)
-        ):
-            return set(data["seen"]), False
+        # Obsługa starego formatu: zwykła lista.
+        if isinstance(data, list):
+            return set(data)
 
-        print("Old/incompatible seen.json detected -> safe bootstrap.")
-        return set(), True
+        # Gdyby później seen.json był dict.
+        if isinstance(data, dict):
+            values = data.get("seen", [])
+            if isinstance(values, list):
+                return set(values)
 
     except Exception as e:
-        print("Could not read seen.json:", e)
-        return set(), True
+        print("Could not load seen.json:", e)
+
+    return set()
 
 
-def save_state(seen):
-    data = {
-        "version": STATE_VERSION,
-        "seen": sorted(seen),
-    }
-
+def save_seen(seen):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+        json.dump(
+            sorted(seen),
+            f,
+            indent=2,
+            ensure_ascii=False
+        )
 
 
-# ============================================================
-# CLOUDFLARE / PAGE FETCHING
-# ============================================================
-
-def is_cloudflare_page(html):
-    low = html.lower()
-
-    indicators = [
-        "just a moment",
-        "cf-chl-",
-        "challenge-platform",
-        "cloudflare ray id",
-        "verify you are human",
-    ]
-
-    return any(x in low for x in indicators)
-
-
-def fetch_html(page, url):
-    """
-    Kilka prób. Jeśli ModLand pokaże chwilowy challenge Cloudflare,
-    czekamy i próbujemy ponownie.
-    """
-    for attempt in range(1, 4):
-        print(f"Opening ({attempt}/3): {url}")
-
-        try:
-            page.goto(
-                url,
-                wait_until="domcontentloaded",
-                timeout=60000,
-            )
-
-            page.wait_for_timeout(5000)
-
-            html = page.content()
-
-            if not is_cloudflare_page(html):
-                return html
-
-            print("Cloudflare challenge detected.")
-
-            page.wait_for_timeout(8000)
-
-            html = page.content()
-
-            if not is_cloudflare_page(html):
-                return html
-
-        except Exception as e:
-            print("Page error:", e)
-
-        page.wait_for_timeout(3000)
-
-    return None
-
-
-# ============================================================
-# HELPERS
-# ============================================================
+# =========================================================
+# BASIC HELPERS
+# =========================================================
 
 def normalize_space(text):
     return re.sub(r"\s+", " ", text or "").strip()
 
 
-def valid_mod_url(url, game_id):
-    """
-    Prawdziwa strona moda:
-    /euro-truck-simulator-2/<category>/<mod>.html
-    /american-truck-simulator-mods/<category>/<mod>.html
-    """
+def clean_title(text):
+    text = normalize_space(text)
 
-    parsed = urlparse(url)
-    path = parsed.path.strip("/")
-    parts = path.split("/")
+    # Usuwa np.:
+    # Mercedes-Benz Atego MP4 2766 - 7 - 3
+    text = re.sub(
+        r"(?:\s*-\s*\d+){1,}\s*$",
+        "",
+        text
+    ).strip()
 
+    # Sporadyczne liczniki na końcu bez myślników.
+    text = re.sub(
+        r"\s+\d+\s+\d+\s*$",
+        "",
+        text
+    ).strip()
+
+    return text
+
+
+def source_root(game_id):
     if game_id == "ETS2":
-        expected_root = "euro-truck-simulator-2"
-    else:
-        expected_root = "american-truck-simulator-mods"
+        return "euro-truck-simulator-2"
+
+    return "american-truck-simulator-mods"
+
+
+def valid_mod_url(url, game_id):
+    parsed = urlparse(url)
+    parts = parsed.path.strip("/").split("/")
+
+    root = source_root(game_id)
 
     if len(parts) < 3:
         return False
 
-    if parts[0] != expected_root:
+    if parts[0] != root:
         return False
 
-    # Odrzuca kategorie / listingi / newest / version itp.
     if parts[1] in {
         "newest",
         "version",
+        "category",
+        "categories",
         "top-rated",
         "top-downloaded",
         "trending",
     }:
         return False
 
-    # ModLand używa .html na stronach modów
     if not parts[-1].lower().endswith(".html"):
         return False
 
@@ -195,55 +142,134 @@ def valid_mod_url(url, game_id):
 
 
 def category_from_url(url):
-    path = urlparse(url).path.strip("/")
-    parts = path.split("/")
+    parts = urlparse(url).path.strip("/").split("/")
 
     if len(parts) < 3:
         return "Other"
 
     slug = parts[1].lower()
 
-    categories = {
+    mapping = {
+        "trucks": "Trucks",
+        "trailers": "Trailers",
+        "sounds": "Sounds",
+        "maps": "Maps",
+        "cars": "Cars",
         "cars-bus": "Cars & Bus",
         "cars-and-bus": "Cars & Bus",
-        "cars": "Cars",
-        "bus": "Bus",
         "interiors": "Interiors",
-        "maps": "Maps",
-        "news": "News",
-        "other": "Other",
-        "parts-tuning": "Parts / Tuning",
-        "parts-and-tuning": "Parts / Tuning",
-        "skins": "Skins",
-        "sounds": "Sounds",
-        "trailers": "Trailers",
-        "trucks": "Trucks",
-        "tutorials": "Tutorials",
-        "tutorials-cheats": "Tutorials & Cheats",
         "graphics": "Graphics",
+        "skins": "Skins",
         "traffic": "Traffic",
         "tuning": "Tuning",
+        "parts-tuning": "Parts / Tuning",
+        "parts-and-tuning": "Parts / Tuning",
         "tools": "Tools",
+        "other": "Other",
     }
 
-    return categories.get(
+    return mapping.get(
         slug,
         slug.replace("-", " ").title()
     )
 
 
-def find_card(h2):
+# =========================================================
+# CLOUDFLARE DETECTION
+# =========================================================
+
+def looks_like_cloudflare(page, html):
     """
-    Idziemy w górę drzewa HTML i szukamy NAJMNIEJSZEGO
-    kontenera zawierającego:
-    - dokładnie ten mod,
-    - View Mod,
-    - added/updated.
+    Ważne:
+    nie wystarczy znaleźć słowo "Cloudflare" w HTML,
+    bo normalna strona może mieć ich skrypty.
+
+    Sprawdzamy faktyczny challenge.
+    """
+    try:
+        title = (page.title() or "").lower()
+    except Exception:
+        title = ""
+
+    low = html.lower()
+
+    if "just a moment" in title:
+        return True
+
+    if "attention required" in title:
+        return True
+
+    strong_signals = [
+        "verify you are human",
+        "performing security verification",
+        "checking if the site connection is secure",
+        "enable javascript and cookies to continue",
+    ]
+
+    return any(x in low for x in strong_signals)
+
+
+# =========================================================
+# FETCHING
+# =========================================================
+
+def fetch_html(page, url):
+    print("Opening:", url)
+
+    try:
+        page.goto(
+            url,
+            wait_until="domcontentloaded",
+            timeout=60000
+        )
+
+        page.wait_for_timeout(5000)
+
+        html = page.content()
+
+        if not looks_like_cloudflare(page, html):
+            return html
+
+        print("Cloudflare challenge detected - waiting...")
+
+        # Jedna spokojna próba zamiast 3 reloadów,
+        # które mogą tylko pogorszyć challenge.
+        page.wait_for_timeout(10000)
+
+        html = page.content()
+
+        if not looks_like_cloudflare(page, html):
+            return html
+
+        print("Cloudflare still active.")
+        return None
+
+    except Exception as e:
+        print("Fetch error:", e)
+        return None
+
+
+# =========================================================
+# CARD DETECTION
+# =========================================================
+
+def find_best_card(anchor, mod_url):
+    """
+    Idziemy po rodzicach anchoru i próbujemy znaleźć najmniejszy
+    kontener, który zawiera:
+    - obrazek,
+    - tekst moda,
+    - informację by/updated/added/version.
     """
 
-    node = h2
+    node = anchor
 
-    for _ in range(9):
+    best = anchor.parent
+
+    for _ in range(8):
+        if node is None:
+            break
+
         node = node.parent
 
         if not isinstance(node, Tag):
@@ -253,23 +279,76 @@ def find_card(h2):
             node.get_text(" ", strip=True)
         )
 
-        h2_count = len(node.find_all("h2"))
+        img = node.find("img")
 
-        has_action = "View Mod" in text
-
-        has_date = (
-            re.search(r"\badded\b", text, re.I)
-            or re.search(r"\bupdated\b", text, re.I)
+        has_metadata = bool(
+            re.search(
+                r"\b(?:by|added|updated|version|downloads?)\b",
+                text,
+                re.I
+            )
         )
 
-        # Kluczowe: kontener nie może obejmować wielu kart.
-        if has_action and has_date and h2_count == 1:
-            return node
+        links_to_same_mod = 0
 
-    return h2.parent
+        for a in node.find_all("a", href=True):
+            full = urljoin(
+                "https://www.modland.net",
+                a.get("href", "")
+            )
+
+            if full.rstrip("/") == mod_url.rstrip("/"):
+                links_to_same_mod += 1
+
+        if img and has_metadata and links_to_same_mod >= 1:
+            best = node
+
+            # Nie chcemy zbyt wielkiego kontenera wielu kart.
+            h2_count = len(node.find_all(["h2", "h3"]))
+
+            if h2_count <= 2:
+                return node
+
+    return best
 
 
-def detect_status(card_text):
+def extract_title(anchor, card):
+    # 1. Heading z linkiem do tego moda.
+    for heading in card.find_all(
+        ["h1", "h2", "h3", "h4", "h5"]
+    ):
+        text = clean_title(
+            heading.get_text(" ", strip=True)
+        )
+
+        if len(text) >= 4:
+            if text.lower() not in {
+                "recently updated",
+                "freshly uploaded",
+            }:
+                return text
+
+    # 2. Alt obrazka.
+    img = anchor.find("img")
+
+    if img:
+        alt = clean_title(img.get("alt", ""))
+
+        if len(alt) >= 4:
+            return alt
+
+    # 3. Tekst samego linku.
+    text = clean_title(
+        anchor.get_text(" ", strip=True)
+    )
+
+    if len(text) >= 4:
+        return text
+
+    return "Unknown Mod"
+
+
+def extract_status(card_text):
     low = card_text.lower()
 
     if "freshly uploaded" in low:
@@ -278,188 +357,188 @@ def detect_status(card_text):
     if "recently updated" in low:
         return "updated"
 
-    # fallback, jeśli label nie znajduje się dokładnie w kontenerze
-    if re.search(r"\badded\s+", low):
+    # Fallback.
+    if re.search(r"\badded\b", low):
         return "new"
 
-    if re.search(r"\bupdated\s+", low):
+    if re.search(r"\bupdated\b", low):
         return "updated"
 
-    return None
+    # Jeśli listing jest newest, a karta nie ma badge'a,
+    # traktujemy ją jako nowy wpis.
+    return "new"
 
 
 def extract_uploader(card_text):
-    """
-    Typowe:
-    added 8 hours ago by mods82 ETS 2 » Trucks 1.60.x
-    """
+    patterns = [
+        r"\bby\s+([A-Za-z0-9_.-]+)",
+        r"\buploader\s*:?\s*([A-Za-z0-9_.-]+)",
+    ]
 
-    match = re.search(
-        r"\b(?:added|updated)\b.+?\bby\s+(.+?)"
-        r"(?=\s+(?:ETS\s*2|ATS)\s*»)",
-        card_text,
-        re.IGNORECASE,
-    )
+    for pattern in patterns:
+        match = re.search(
+            pattern,
+            card_text,
+            re.I
+        )
 
-    if match:
-        return normalize_space(match.group(1))
+        if match:
+            name = match.group(1)
 
-    return "Unknown uploader"
+            if name.lower() not in {
+                "modland",
+                "modland.net",
+            }:
+                return name
+
+    return "ModLand.net"
 
 
 def extract_game_version(card):
     """
-    Najpierw bierzemy anchor wersji, a nie liczby z tytułu,
-    downloadów, lajków itd.
+    Preferujemy anchor do /version/.
     """
-
     for a in card.find_all("a", href=True):
         href = a.get("href", "")
-        text = normalize_space(a.get_text(" ", strip=True))
+        text = normalize_space(
+            a.get_text(" ", strip=True)
+        )
 
         if "/version/" in href:
             match = re.search(
-                r"\b\d+\.\d+(?:\.[xX0-9]+)?"
-                r"(?:-\d+\.\d+(?:\.[xX0-9]+)?)?\b",
-                text,
+                r"\b1\.\d{2}(?:\.[0-9xX]+)?\b",
+                text
             )
 
             if match:
                 return match.group(0)
 
-    # fallback z całej karty
     text = normalize_space(
         card.get_text(" ", strip=True)
     )
 
-    # Szukamy wersji stojącej za "ETS 2 » Category" / "ATS » Category"
-    match = re.search(
-        r"(?:ETS\s*2|ATS)\s*»\s*[^»]+?"
-        r"\s+(\d+\.\d+(?:\.[xX0-9]+)?"
-        r"(?:-\d+\.\d+(?:\.[xX0-9]+)?)?)",
-        text,
-        re.IGNORECASE,
+    matches = re.findall(
+        r"\b1\.\d{2}(?:\.[0-9xX]+)?\b",
+        text
     )
 
-    if match:
-        return match.group(1)
+    if matches:
+        return matches[-1]
 
     return "Not specified"
 
 
-def extract_mod_version(title, game_version):
+def extract_mod_version(title, card_text, game_version):
     """
-    ModLand często trzyma wersję moda bezpośrednio w tytule.
-    Preferujemy jawne v1.2 / V2.0 itd.
-
-    Jeśli jej nie ma, próbujemy rozsądnie odczytać końcową liczbę.
+    Szukamy:
+    v1.3
+    V2.0
+    version 1.4.0
     """
 
-    explicit = re.search(
-        r"\bv\s*([0-9]+(?:\.[0-9A-Za-z]+){1,5})\b",
-        title,
-        re.IGNORECASE,
-    )
+    patterns = [
+        r"\b[vV]\s*([0-9]+(?:\.[0-9A-Za-z]+){1,5})\b",
+        r"\bversion\s+([0-9]+(?:\.[0-9A-Za-z]+){1,5})\b",
+    ]
 
-    if explicit:
-        return "v" + explicit.group(1)
+    combined = f"{title} {card_text}"
 
-    # np. "... Sound Pack 1.3"
+    for pattern in patterns:
+        match = re.search(
+            pattern,
+            combined,
+            re.I
+        )
+
+        if match:
+            return "v" + match.group(1)
+
+    # Końcowa liczba z tytułu np. "Sound Pack 1.3"
     trailing = re.search(
         r"(?<!\d)(\d+(?:\.\d+){1,4})\s*$",
-        title,
+        title
     )
 
     if trailing:
         candidate = trailing.group(1)
 
-        # Nie traktujemy kompatybilności 1.60 jako wersji moda.
-        gv_clean = re.sub(
-            r"[^0-9.]",
-            "",
-            game_version or ""
-        ).strip(".")
-
-        if candidate != gv_clean:
+        if candidate != game_version:
             return candidate
 
     return "Not listed"
 
 
-def extract_image(card, mod_url):
-    """
-    Najpierw szukamy obrazka wewnątrz linku prowadzącego
-    dokładnie do danego moda. To zapobiega braniu avatara autora,
-    reklamy czy ikonki.
-    """
-
-    def image_url_from_tag(img):
-        if not img:
-            return None
-
-        for attr in [
-            "data-src",
-            "data-lazy-src",
-            "data-original",
-            "src",
-        ]:
-            value = img.get(attr)
-
-            if value and not value.startswith("data:"):
-                return urljoin(
-                    "https://www.modland.net",
-                    value
-                )
-
-        srcset = img.get("srcset")
-
-        if srcset:
-            candidates = [
-                part.strip().split(" ")[0]
-                for part in srcset.split(",")
-                if part.strip()
-            ]
-
-            if candidates:
-                return urljoin(
-                    "https://www.modland.net",
-                    candidates[-1]
-                )
-
+def get_img_url(img):
+    if not img:
         return None
 
-    # Najlepsza opcja
+    for attr in [
+        "data-src",
+        "data-lazy-src",
+        "data-original",
+        "src",
+    ]:
+        value = img.get(attr)
+
+        if (
+            value
+            and not value.startswith("data:")
+        ):
+            return urljoin(
+                "https://www.modland.net",
+                value
+            )
+
+    srcset = img.get("srcset")
+
+    if srcset:
+        parts = [
+            x.strip().split(" ")[0]
+            for x in srcset.split(",")
+            if x.strip()
+        ]
+
+        if parts:
+            return urljoin(
+                "https://www.modland.net",
+                parts[-1]
+            )
+
+    return None
+
+
+def extract_image(card, mod_url):
+    # Najpierw obrazek będący częścią linku do moda.
     for a in card.find_all("a", href=True):
-        target = urljoin(
+        full = urljoin(
             "https://www.modland.net",
             a.get("href", "")
         )
 
-        if target.rstrip("/") == mod_url.rstrip("/"):
-            img = a.find("img")
-            url = image_url_from_tag(img)
+        if full.rstrip("/") == mod_url.rstrip("/"):
+            url = get_img_url(a.find("img"))
 
             if url:
                 return url
 
-    # Fallback: pierwszy duży sensowny obrazek z karty
+    # Fallback.
     for img in card.find_all("img"):
-        url = image_url_from_tag(img)
+        url = get_img_url(img)
 
         if not url:
             continue
 
         low = url.lower()
 
-        bad_words = [
-            "avatar",
-            "profile",
-            "logo",
-            "icon",
-            "flag",
-        ]
-
-        if any(word in low for word in bad_words):
+        if any(
+            x in low
+            for x in [
+                "avatar",
+                "icon",
+                "logo",
+                "flag",
+            ]
+        ):
             continue
 
         return url
@@ -467,95 +546,130 @@ def extract_image(card, mod_url):
     return None
 
 
-def event_key(mod):
-    """
-    Dla nowych uploadów URL wystarczy.
-    Dla update'ów dodajemy wersję, żeby nowa wersja mogła pojawić się
-    jako nowy event, ale ten sam update nie spamował co 15 minut.
-    """
+# =========================================================
+# SCRAPER
+# =========================================================
 
-    if mod["status"] == "updated":
-        return (
-            f"updated|{mod['url']}|"
-            f"{mod['version']}|{mod['game_version']}"
+def parse_listing(html, game_id, game_name):
+    soup = BeautifulSoup(
+        html,
+        "html.parser"
+    )
+
+    candidates = {}
+
+    for a in soup.find_all("a", href=True):
+        href = a.get("href", "").strip()
+
+        if not href:
+            continue
+
+        full = urljoin(
+            "https://www.modland.net",
+            href
         )
 
-    return f"new|{mod['url']}"
+        if not valid_mod_url(
+            full,
+            game_id
+        ):
+            continue
 
+        # Zbieramy wszystkie anchory prowadzące do tego samego moda.
+        candidates.setdefault(
+            full,
+            []
+        ).append(a)
 
-# ============================================================
-# SCRAPER
-# ============================================================
-
-def extract_mods_from_html(html, game_id, game_name):
-    soup = BeautifulSoup(html, "html.parser")
+    print(
+        f"{game_id}: {len(candidates)} unique mod URLs"
+    )
 
     mods = []
-    used_urls = set()
 
-    # KLUCZOWA ZMIANA:
-    # nie chodzimy po wszystkich <a>.
-    # Bierzemy wyłącznie tytuły kart modów znajdujące się w <h2>.
-    for h2 in soup.find_all("h2"):
-        link_tag = h2.find("a", href=True)
+    for mod_url, anchors in candidates.items():
+        # Wybieramy anchor z największą ilością sensownego tekstu/obrazka.
+        def anchor_score(a):
+            score = len(
+                normalize_space(
+                    a.get_text(" ", strip=True)
+                )
+            )
 
-        if not link_tag:
-            continue
+            if a.find("img"):
+                score += 100
 
-        mod_url = urljoin(
-            "https://www.modland.net",
-            link_tag.get("href", "")
+            if a.find(
+                ["h1", "h2", "h3", "h4"]
+            ):
+                score += 200
+
+            return score
+
+        anchor = max(
+            anchors,
+            key=anchor_score
         )
 
-        if not valid_mod_url(mod_url, game_id):
-            continue
-
-        if mod_url in used_urls:
-            continue
-
-        card = find_card(h2)
-
-        if not card:
-            continue
+        card = find_best_card(
+            anchor,
+            mod_url
+        )
 
         card_text = normalize_space(
             card.get_text(" ", strip=True)
         )
 
-        status = detect_status(card_text)
-
-        if status is None:
-            continue
-
-        # Użytkownik chce przede wszystkim NOWE uploady.
-        if status == "updated" and not TRACK_UPDATES:
-            continue
-
-        # Tytuł jest WYŁĄCZNIE z H2.
-        # Dzięki temu nie dokleja -7, -3, downloadów itd.
-        title = normalize_space(
-            h2.get_text(" ", strip=True)
+        title = extract_title(
+            anchor,
+            card
         )
 
-        if not title:
+        # Nie przyjmujemy nagłówków sekcji jako tytułu moda.
+        if title.lower() in {
+            "recently updated",
+            "freshly uploaded",
+            "view mod",
+        }:
             continue
 
-        game_version = extract_game_version(card)
+        status = extract_status(
+            card_text
+        )
+
+        if (
+            status == "updated"
+            and not TRACK_UPDATES
+        ):
+            continue
+
+        game_version = extract_game_version(
+            card
+        )
+
         version = extract_mod_version(
             title,
+            card_text,
             game_version
         )
 
-        uploader = extract_uploader(card_text)
-        category = category_from_url(mod_url)
-        image = extract_image(card, mod_url)
+        uploader = extract_uploader(
+            card_text
+        )
+
+        image = extract_image(
+            card,
+            mod_url
+        )
 
         mod = {
             "title": title,
             "url": mod_url,
             "game": game_name,
             "game_id": game_id,
-            "category": category,
+            "category": category_from_url(
+                mod_url
+            ),
             "game_version": game_version,
             "version": version,
             "uploader": uploader,
@@ -563,57 +677,65 @@ def extract_mods_from_html(html, game_id, game_name):
             "status": status,
         }
 
-        used_urls.add(mod_url)
         mods.append(mod)
 
     print(
-        f"{game_id}: parsed {len(mods)} "
-        f"{'new/updated' if TRACK_UPDATES else 'fresh uploads'}"
+        f"{game_id}: parsed {len(mods)} mods"
     )
 
     return mods
 
 
 def fetch_source(page, source):
-    """
-    Próbujemy /newest.
-    Jeśli Cloudflare akurat blokuje ten URL,
-    próbujemy /newest/today.
-    """
-
     for url in source["urls"]:
-        html = fetch_html(page, url)
+        html = fetch_html(
+            page,
+            url
+        )
 
-        if html:
-            mods = extract_mods_from_html(
-                html,
-                source["id"],
-                source["name"],
-            )
+        if html is None:
+            continue
 
-            # Strona mogła się załadować, ale przez challenge
-            # lub zmianę HTML dać zero. Próbujemy fallback.
-            if mods:
-                print(
-                    f"{source['id']}: using {url}"
-                )
-                return mods
+        mods = parse_listing(
+            html,
+            source["id"],
+            source["name"]
+        )
 
+        if mods:
             print(
-                f"{source['id']}: no valid cards at {url}, "
-                "trying fallback..."
+                f"{source['id']}: using {url}"
             )
+            return mods
 
     print(
-        f"WARNING: {source['id']} could not be parsed."
+        f"WARNING: {source['id']} unavailable."
     )
 
     return None
 
 
-# ============================================================
+# =========================================================
+# EVENT KEY
+# =========================================================
+
+def event_key(mod):
+    if mod["status"] == "updated":
+        return (
+            "updated|"
+            + mod["url"]
+            + "|"
+            + mod["version"]
+            + "|"
+            + mod["game_version"]
+        )
+
+    return "new|" + mod["url"]
+
+
+# =========================================================
 # DISCORD
-# ============================================================
+# =========================================================
 
 def send_discord(mod):
     if mod["status"] == "updated":
@@ -626,7 +748,10 @@ def send_discord(mod):
             "name": mod["uploader"]
         },
 
-        "title": f"{heading}: {mod['title']}"[:256],
+        "title": (
+            f"{heading}: {mod['title']}"
+        )[:256],
+
         "url": mod["url"],
 
         "description": (
@@ -670,13 +795,11 @@ def send_discord(mod):
         "embeds": [embed],
     }
 
-    # Discord może chwilowo zwrócić 429.
-    # Robimy retry zamiast wywalać cały watcher.
-    for attempt in range(1, 4):
+    for attempt in range(3):
         response = requests.post(
             WEBHOOK,
             json=payload,
-            timeout=30,
+            timeout=30
         )
 
         if response.status_code == 429:
@@ -691,8 +814,8 @@ def send_discord(mod):
                 wait = 2
 
             print(
-                f"Discord rate limit. "
-                f"Waiting {wait}s..."
+                f"Discord rate limit: "
+                f"waiting {wait}s"
             )
 
             time.sleep(wait)
@@ -706,16 +829,17 @@ def send_discord(mod):
     )
 
 
-# ============================================================
+# =========================================================
 # MAIN
-# ============================================================
+# =========================================================
 
 def main():
-    old_seen, bootstrap_required = load_state()
+    old_seen = load_seen()
 
-    current_seen = set()
     discovered = []
-    source_success = False
+    current_keys = set()
+
+    successful_sources = 0
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -734,13 +858,11 @@ def main():
             locale="en-US",
             viewport={
                 "width": 1920,
-                "height": 1080,
-            },
+                "height": 1080
+            }
         )
 
         for source in SOURCES:
-            # Osobna karta dla każdego źródła.
-            # Pomaga, jeśli jedna strona dostanie challenge.
             page = context.new_page()
 
             try:
@@ -754,81 +876,74 @@ def main():
             if mods is None:
                 continue
 
-            source_success = True
+            successful_sources += 1
 
             for mod in mods:
-                key = event_key(mod)
-
-                current_seen.add(key)
                 discovered.append(mod)
+                current_keys.add(
+                    event_key(mod)
+                )
 
         browser.close()
 
-    if not source_success:
-        raise RuntimeError(
-            "Neither ETS2 nor ATS listing could be parsed. "
-            "State was NOT modified."
+    # Jeśli dziś Cloudflare zablokuje oba źródła:
+    # NIE kasujemy seen.json i NIE wywalamy workflow.
+    if successful_sources == 0:
+        print(
+            "Both ModLand sources are temporarily unavailable."
         )
+        print(
+            "State preserved. Nothing sent."
+        )
+        return
 
-    # --------------------------------------------------------
-    # MANUAL RUN = TEST
-    # --------------------------------------------------------
-    #
-    # Kliknięcie "Run workflow" ręcznie wyśle dokładnie
-    # JEDEN najnowszy znaleziony mod jako test.
-    #
-    # Harmonogram GitHub Actions nie robi testów.
-    #
     manual_run = (
         os.getenv("GITHUB_EVENT_NAME")
         == "workflow_dispatch"
     )
 
+    # Ręczny Run workflow = jeden test.
     if manual_run:
         if discovered:
             test_mod = discovered[0]
 
             print(
-                "Manual test -> sending:",
+                "MANUAL TEST:",
                 test_mod["title"]
             )
 
-            send_discord(test_mod)
+            send_discord(
+                test_mod
+            )
 
         else:
             print(
-                "Manual test: no fresh uploads found."
+                "Manual test: no mods parsed."
             )
 
-        # Jednocześnie zapisujemy aktualny stan,
-        # żeby schedule później nie wysłał wszystkiego naraz.
-        save_state(
-            old_seen | current_seen
+        save_seen(
+            old_seen | current_keys
         )
 
         return
 
-    # --------------------------------------------------------
-    # SAFE BOOTSTRAP
-    # --------------------------------------------------------
-
-    if bootstrap_required:
-        save_state(current_seen)
-
-        print(
-            f"Bootstrap complete: "
-            f"saved {len(current_seen)} current events."
+    # Jeśli seen.json jest pusty, pierwszy automatyczny run
+    # tylko zapamięta obecną listę.
+    if not old_seen:
+        save_seen(
+            current_keys
         )
 
         print(
-            "Nothing sent to Discord on bootstrap."
+            f"Bootstrap: saved "
+            f"{len(current_keys)} existing mods."
+        )
+
+        print(
+            "Nothing sent on first automatic run."
         )
 
         return
-
-    # --------------------------------------------------------
-    # NORMAL AUTOMATIC RUN
-    # --------------------------------------------------------
 
     new_mods = []
 
@@ -842,21 +957,22 @@ def main():
         f"New mods detected: {len(new_mods)}"
     )
 
-    # reversed = jeśli ModLand pokazuje od najnowszego,
-    # Discord dostanie kilka nowych w kolejności starszy -> najnowszy.
-    for mod in reversed(new_mods):
+    for mod in reversed(
+        new_mods
+    ):
         print(
             "Sending:",
             mod["title"]
         )
 
-        send_discord(mod)
+        send_discord(
+            mod
+        )
 
-        # Mała przerwa przy wielu postach
         time.sleep(1)
 
-    save_state(
-        old_seen | current_seen
+    save_seen(
+        old_seen | current_keys
     )
 
 
