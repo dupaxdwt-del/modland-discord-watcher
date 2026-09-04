@@ -4,7 +4,7 @@ import re
 import requests
 
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 from playwright.sync_api import sync_playwright
 
 
@@ -45,187 +45,223 @@ def fetch_html(page, url):
     return page.content()
 
 
-def get_mod_links(page, url):
-    html = fetch_html(page, url)
-    soup = BeautifulSoup(html, "html.parser")
+def category_from_url(url):
+    path = urlparse(url).path.strip("/")
+    parts = path.split("/")
 
-    results = []
-    used = set()
+    if len(parts) < 3:
+        return "Other"
 
-    for a in soup.find_all("a", href=True):
-        href = a.get("href", "").strip()
-        text = a.get_text(" ", strip=True)
+    category = parts[1]
 
-        if not href or not text:
-            continue
+    names = {
+        "sounds": "Sounds",
+        "trucks": "Trucks",
+        "trailers": "Trailers",
+        "maps": "Maps",
+        "cars": "Cars",
+        "cars-bus": "Cars & Bus",
+        "cars-and-bus": "Cars & Bus",
+        "interiors": "Interiors",
+        "tuning": "Tuning",
+        "graphics": "Graphics",
+        "other": "Other",
+        "tools": "Tools",
+        "skins": "Skins",
+        "traffic": "Traffic",
+    }
 
-        full = urljoin("https://www.modland.net", href)
+    return names.get(
+        category,
+        category.replace("-", " ").title()
+    )
 
-        # Pomijamy listingi, kategorie i inne strony systemowe
-        bad_parts = [
-            "/newest",
-            "/category/",
-            "/categories/",
-            "/cars-bus",
-            "/cars-and-bus",
-            "/trucks",
-            "/trailers",
-            "/sounds",
-            "/maps",
-        ]
 
-        if any(full.rstrip("/").endswith(x) for x in bad_parts):
-            continue
+def find_card(anchor):
+    node = anchor
 
-        # Musi należeć do ETS2 albo ATS
-        if not (
-            "/euro-truck-simulator-2/" in full
-            or "/american-truck-simulator-mods/" in full
-        ):
-            continue
+    for _ in range(5):
+        if node is None:
+            break
 
-        # Link musi prowadzić głębiej niż tylko do kategorii
-        path = full.split("modland.net", 1)[-1].strip("/")
-        if path.count("/") < 2:
-            continue
+        if hasattr(node, "find") and node.find("img"):
+            return node
 
-        if full not in used:
-            used.add(full)
-            results.append((text, full))
+        node = node.parent
 
-    print(f"Found {len(results)} possible mod links")
-    return results
+    return anchor
 
-    for a in soup.find_all("a", href=True):
-        href = a.get("href", "")
-        text = a.get_text(" ", strip=True)
+
+def clean_title(anchor):
+    # Najpierw próbujemy znaleźć normalny nagłówek
+    heading = anchor.find(["h1", "h2", "h3", "h4", "h5"])
+
+    if heading:
+        title = heading.get_text(" ", strip=True)
+        if title:
+            return title
+
+    # Jeżeli ModLand nie używa headingu,
+    # bierzemy pierwszy sensowny kawałek tekstu
+    strings = list(anchor.stripped_strings)
+
+    for text in strings:
+        text = text.strip()
 
         if not text:
             continue
 
-        if "/newest" in href:
+        if text.lower() in [
+            "view mod",
+            "download",
+            "read more"
+        ]:
             continue
 
-        if (
-            "/euro-truck-simulator-2/" in href
-            or "/american-truck-simulator-mods/" in href
-        ):
-            full = urljoin("https://www.modland.net", href)
+        if len(text) >= 5:
+            return text
 
-            results.append((text, full))
+    return "Unknown Mod"
 
-    unique = []
+
+def extract_mods(page, page_url, game):
+    html = fetch_html(page, page_url)
+
+    if "just a moment" in html.lower():
+        print(f"{game}: Cloudflare challenge - skipping")
+        return []
+
+    soup = BeautifulSoup(html, "html.parser")
+
+    mods = []
     used = set()
 
-    for title, link in results:
-        if link not in used:
-            used.add(link)
-            unique.append((title, link))
+    if game == "ETS2":
+        required_path = "/euro-truck-simulator-2/"
+    else:
+        required_path = "/american-truck-simulator-mods/"
 
-    print(f"Found {len(unique)} possible mod links")
+    for a in soup.find_all("a", href=True):
+        href = a.get("href", "").strip()
 
-    return unique
+        if not href:
+            continue
 
+        full = urljoin("https://www.modland.net", href)
 
-def get_details(page, title, url, game):
-    try:
-        html = fetch_html(page, url)
-        if "cloudflare" in html.lower() and "just a moment" in html.lower():
-            raise Exception("Cloudflare challenge detected")
-        soup = BeautifulSoup(html, "html.parser")
+        if required_path not in full:
+            continue
 
-        og_title = soup.find("meta", property="og:title")
+        if "/newest" in full:
+            continue
 
-        if og_title and og_title.get("content"):
-            title = og_title["content"].strip()
+        path = urlparse(full).path.strip("/")
+        parts = path.split("/")
 
-        og_image = soup.find("meta", property="og:image")
+        # np.:
+        # euro-truck-simulator-2/sounds/mod-name.html
+        # Muszą być co najmniej 3 części
+        if len(parts) < 3:
+            continue
 
-        image = None
+        # Większość prawdziwych stron modów ModLand kończy się .html
+        if not parts[-1].lower().endswith(".html"):
+            continue
 
-        if og_image and og_image.get("content"):
-            image = urljoin(
-                "https://www.modland.net",
-                og_image["content"]
-            )
+        if full in used:
+            continue
 
-        text = soup.get_text(" ", strip=True)
+        used.add(full)
 
+        title = clean_title(a)
+        card = find_card(a)
+
+        card_text = card.get_text(
+            " ",
+            strip=True
+        )
+
+        # VERSION
         version = "Unknown"
+
+        version_match = re.search(
+            r"\bv\d+(?:\.\d+)*(?:[A-Za-z0-9._-]*)?",
+            card_text,
+            re.IGNORECASE
+        )
+
+        if version_match:
+            version = version_match.group(0)
+
+        # GAME VERSION
         game_version = "Unknown"
-        category = "Other"
+
+        gv_matches = re.findall(
+            r"\b1\.\d{2}(?:\.[0-9xX]+)?\b",
+            card_text
+        )
+
+        if gv_matches:
+            game_version = gv_matches[-1]
+
+        # UPLOADER
         uploader = "Unknown"
 
-        match = re.search(
-            r"Latest Version\s+([^\s]+)",
-            text,
-            re.IGNORECASE
-        )
-
-        if match:
-            version = match.group(1)
-
-        match = re.search(
-            r"Game Version\s+([0-9.]+x?)",
-            text,
-            re.IGNORECASE
-        )
-
-        if match:
-            game_version = match.group(1)
-
-        match = re.search(
-            r"Category\s+(.+?)\s+Game Version",
-            text,
-            re.IGNORECASE
-        )
-
-        if match:
-            category = match.group(1).strip()
-
-        match = re.search(
+        uploader_match = re.search(
             r"\bby\s+([A-Za-z0-9_.-]+)",
-            text,
+            card_text,
             re.IGNORECASE
         )
 
-        if match:
-            uploader = match.group(1)
+        if uploader_match:
+            uploader = uploader_match.group(1)
 
-        return {
+        # IMAGE
+        image = None
+        img = card.find("img")
+
+        if img:
+            image_url = (
+                img.get("data-src")
+                or img.get("data-lazy-src")
+                or img.get("src")
+            )
+
+            if image_url:
+                image = urljoin(
+                    "https://www.modland.net",
+                    image_url
+                )
+
+        mods.append({
             "title": title,
-            "url": url,
+            "url": full,
             "game": (
                 "Euro Truck Simulator 2"
                 if game == "ETS2"
                 else "American Truck Simulator"
             ),
+            "short_game": game,
             "version": version,
             "game_version": game_version,
-            "category": category,
+            "category": category_from_url(full),
             "uploader": uploader,
             "image": image,
-        }
+        })
 
-    except Exception as e:
-        print("Detail error:", e)
+    print(f"{game}: Found {len(mods)} mod pages")
 
-        return {
-            "title": title,
-            "url": url,
-            "game": game,
-            "version": "Unknown",
-            "game_version": "Unknown",
-            "category": "Other",
-            "uploader": "Unknown",
-            "image": None,
-        }
+    return mods
 
 
 def send_discord(mod):
     embed = {
         "author": {
-            "name": mod["uploader"]
+            "name": (
+                mod["uploader"]
+                if mod["uploader"] != "Unknown"
+                else "ModLand.net"
+            )
         },
 
         "title": f"New Mod Uploaded: {mod['title']}",
@@ -280,6 +316,7 @@ def main():
 
     current_seen = set()
     new_mods = []
+    all_mods = []
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -302,24 +339,45 @@ def main():
         page = context.new_page()
 
         for game, page_url in PAGES:
-            mods = get_mod_links(page, page_url)
+            mods = extract_mods(
+                page,
+                page_url,
+                game
+            )
 
-            if game == "ETS2" and mods:
-                title, link = mods[0]
-                mod = get_details(page, title, link, game)
-                send_discord(mod)
-                print("TEST SENT:", mod["title"])
-                browser.close()
-                return
+            all_mods.extend(mods)
 
-            for title, link in mods:
-                current_seen.add(link)
+            for mod in mods:
+                current_seen.add(mod["url"])
 
-                if old_seen is not None and link not in old_seen:
-                    new_mods.append(
-                        (game, title, link)
-                    )
+                if (
+                    old_seen is not None
+                    and mod["url"] not in old_seen
+                ):
+                    new_mods.append(mod)
 
+        # Ręczne odpalenie w Actions = TEST
+        # Wyśle jeden najnowszy istniejący mod.
+        if (
+            os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
+            and all_mods
+        ):
+            send_discord(all_mods[0])
+
+            print(
+                "MANUAL TEST SENT:",
+                all_mods[0]["title"]
+            )
+
+            save_seen(
+                current_seen
+                | (old_seen or set())
+            )
+
+            browser.close()
+            return
+
+        # Pierwsze automatyczne uruchomienie
         if old_seen is None:
             save_seen(current_seen)
 
@@ -335,14 +393,7 @@ def main():
             f"New mods detected: {len(new_mods)}"
         )
 
-        for game, title, link in reversed(new_mods):
-            mod = get_details(
-                page,
-                title,
-                link,
-                game
-            )
-
+        for mod in reversed(new_mods):
             send_discord(mod)
 
             print(
